@@ -72,4 +72,9 @@ def draw_comparison_batch(cfg, x_all, device, mix_rng=None):
     e = torch.randn_like(x)
     t, r = sample_imf_times(len(x), cfg, device, mix_rng)
 
+    if cfg.get("study_arm") in {"D_r0_zero", "E_r0_upper"}:
+        off = slice(len(x) // 2, None)
+        t[off] = torch.rand_like(t[off])
+        r[off] = 0.0
+
     return interpolate(x, e, t), e - x, t, r
