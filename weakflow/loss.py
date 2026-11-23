@@ -79,8 +79,12 @@ def draw_comparison_features(d, cfg, generator):
     )
 
 
-def weak_summary(model, z, y, t, r, features, cfg):
-    # ネットワークはfloat32、弱モーメントの集計はfloat64。
+def weak_summary(model, z, y, t, r, features, cfg, transform=None):
+    arm = cfg.get("study_arm", "A_original")
+    use_r0 = arm in {"D_r0_zero", "E_r0_upper"}
+    use_upper = arm == "E_r0_upper"
+
+    # F_theta = (t-r) u_theta(z,r,t)
     f = (bc(t - r) * model(z, r, t, aug_cond=None)).flatten(1).double()
 
     zz = z.flatten(1).double()
@@ -89,34 +93,69 @@ def weak_summary(model, z, y, t, r, features, cfg):
     rr = r.double()[:, None]
 
     wz, wr, wt, phase, amplitude = features
+    angle = zz @ wz.T + rr * wr + tt * wt + phase
 
-    xi = zz @ wz.T + rr * wr + tt * wt + phase
+    # psi と、条件付き直線 z_t=x+t*y に沿った微分
+    psi = amplitude * angle.cos()
+    dpsi = -amplitude * angle.sin() * (yy @ wz.T + wt)
 
-    cos_xi = amplitude * xi.cos()
-    sin_xi = amplitude * xi.sin()
-    
-    phi = (1 - tt) * cos_xi
+    if use_upper:
+        # E: phi=psi。上端でも消えない。
+        phi = psi
+        aphi = dpsi
+    else:
+        # A, B, C, D: phi=(1-t)*psi
+        phi = (1 - tt) * psi
+        aphi = -psi + (1 - tt) * dpsi
 
-    # 従来の Aφ = ∂tφ + y・∇zφ
-    aphi = -cos_xi - (1 - tt) * sin_xi * (yy @ wz.T + wt)
-    aphi = aphi + off_time_score(rr, tt, cfg) * phi
+    if not use_r0:
+        # A, B, C: リポジトリの元の時間密度を使う。
+        # D, E: t は一様なので、この項はゼロ。
+        aphi = aphi + off_time_score(rr, tt, cfg) * phi
 
-    # s = Σ_i K_i  （形状 M × d）
+    if transform is not None:
+        # C: テスト関数軸に T_train を掛ける。
+        # S と Q を作る前に、両方の係数を変換する。
+        aphi = aphi @ transform.T
+        phi = phi @ transform.T
+
+    # 内部項 K_i = aphi_i ⊗ f_i + phi_i ⊗ y_i
     s = aphi.T @ f + phi.T @ yy
-
-    # q = Σ_i ||K_i||²
-    # K_iを(B,M,d)で保持せず、展開式で計算する。
     q = (
         aphi.square() * f.square().sum(1)[:, None]
         + phi.square() * yy.square().sum(1)[:, None]
         + 2 * aphi * phi * (f * yy).sum(1)[:, None]
     ).sum()
 
+    if use_upper:
+        # E: 内部点と同じ画像・ノイズの組から上端 e を復元する。
+        e = z + bc(1 - t) * y
+        zero = torch.zeros_like(r)
+        one = torch.ones_like(t)
+
+        # r=0, t=1 なので F_theta(e,0,1) = u_theta(e,0,1)
+        f1 = model(e, zero, one, aug_cond=None).flatten(1).double()
+        angle1 = e.flatten(1).double() @ wz.T + wt + phase
+        boundary = -amplitude * angle1.cos()
+
+        # K_i に boundary_i ⊗ f1_i を足す。
+        s = s + boundary.T @ f1
+
+        # Q は「内部項＋境界項」の二乗。
+        # 境界項の二乗と、内部の2項との交差項をすべて足す。
+        q = q + (
+            boundary.square() * f1.square().sum(1)[:, None]
+            + 2 * aphi * boundary * (f * f1).sum(1)[:, None]
+            + 2 * phi * boundary * (yy * f1).sum(1)[:, None]
+        ).sum()
+
     return s, q
 
 
 
-def backward_comparison(model, batch, cfg, feature_rng):
+def backward_comparison(
+    model, batch, cfg, feature_rng, fixed_features=None, transform=None
+):
 
     z, y, t, r = batch
     device = z.device
@@ -144,7 +183,10 @@ def backward_comparison(model, batch, cfg, feature_rng):
 
     # ② 非対角512組全体の弱損失
     # 全サンプル・両方の計算で同じテスト関数を使用する。
-    features = draw_comparison_features(d, cfg, feature_rng)
+    if fixed_features is None:
+        features = draw_comparison_features(d, cfg, feature_rng)
+    else:
+        features = fixed_features
 
     s_all = torch.zeros(cfg["features"], d, device=device, dtype=torch.float64)
     q_all = torch.zeros((), device=device, dtype=torch.float64)
@@ -156,7 +198,7 @@ def backward_comparison(model, batch, cfg, feature_rng):
 
             sl = slice(start, min(start + mb, b))
 
-            s, q = weak_summary(model, z[sl], y[sl], t[sl], r[sl], features, cfg)
+            s, q = weak_summary(model, z[sl], y[sl], t[sl], r[sl], features, cfg, transform=transform)
 
             s_all += s
             q_all += q
@@ -173,7 +215,7 @@ def backward_comparison(model, batch, cfg, feature_rng):
       
         sl = slice(start, min(start + mb, b))
 
-        s, q = weak_summary(model, z[sl], y[sl], t[sl], r[sl], features, cfg)
+        s, q = weak_summary(model, z[sl], y[sl], t[sl], r[sl], features, cfg, transform=transform)
 
         surrogate = (2 * (s_all * s).sum() - q) / denominator
 
