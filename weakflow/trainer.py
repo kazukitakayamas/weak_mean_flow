@@ -165,6 +165,25 @@ def train(
 
     del saved
 
+    # 段階2・3の設定。従来のconfigではAとして動作する。
+    arm = cfg.get("study_arm", "A_original")
+    if arm not in {"A_original", "B_fixed", "C_gram", "D_r0_zero", "E_r0_upper"}:
+        raise ValueError(f"未知の study_arm: {arm}")
+
+    fixed_features = None
+    transform = None
+
+    if arm != "A_original":
+        bundle = torch.load(
+            cfg["feature_bundle"],
+            map_location=device,
+            weights_only=True,
+        )
+        fixed_features = tuple(bundle["bank"])
+
+        if arm == "C_gram":
+            transform = bundle["T_train"]
+
     # 再開時も、その実行で使った設定を記録する。
     with (run_dir / f"config_until_{total_steps:06d}.yaml").open("w") as f:
         yaml.safe_dump(
@@ -195,6 +214,8 @@ def train(
 
         metrics = backward_comparison(
             model, batch, cfg, feature_rng,
+            fixed_features=fixed_features,
+            transform=transform,
         )
 
         if not bool(torch.isfinite(metrics).all()):
