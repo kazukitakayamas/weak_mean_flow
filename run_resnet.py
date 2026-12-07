@@ -363,7 +363,7 @@ def native_groupnorm(module):
             native_groupnorm(child)
     return module
 
-def train_layer(layer):
+def train_layer(layer, *, extra_backward=None, evaluate_checkpoint=evaluate):
     folder = OUT / layer
     folder.mkdir(exist_ok=True)
     latest = folder / "latest.pt"
@@ -386,7 +386,7 @@ def train_layer(layer):
     print(layer, "start =", start, "channels =", stats[0].shape[1], flush=True)
     milestones = set(EVAL_STEPS) | {STEPS}
     if start in milestones:
-        evaluate({"raw": net, "ema": ema}, folder, start)
+        evaluate_checkpoint({"raw": net, "ema": ema}, folder, start)
     backward_bs, forward_bs = MICRO, FORWARD_MICRO
     for step in range(start + 1, STEPS + 1):
         warm_trial = step == max(2, start + 1) and step <= WARMUP
@@ -419,6 +419,8 @@ def train_layer(layer):
                 weak_backward(net, pack, pos, active, backward_bs)
                 row.update({f"U_{m}_{label}": value for m, value in pack[2].items()})
                 del pack
+        if extra_backward is not None:
+            row.update(extra_backward(net, cnn, step, backward_bs, history))
         opt.step()
         update_ema(ema, net, step)
         history.append(row)
@@ -439,7 +441,7 @@ def train_layer(layer):
         if step in milestones:
             opt.zero_grad(set_to_none=True)
             torch.cuda.reset_peak_memory_stats()
-            evaluate({"raw": net, "ema": ema}, folder, step)
+            evaluate_checkpoint({"raw": net, "ema": ema}, folder, step)
             print("FID peak", round(torch.cuda.max_memory_allocated()/2**30, 2), "GiB", flush=True)
 
 
