@@ -53,7 +53,7 @@ def grad_norm(grads):
     return torch.linalg.vector_norm(torch.stack([g.norm() for g in grads if g is not None])).item()
 
 
-def drift_backward(net, cnn, step, micro, history):
+def drift_backward(net, cnn, step, micro, history, *, fixed_weight=None):
     # Independent RNG keeps the weak batch identical across the two arms.
     cpu_rng = torch.Generator().manual_seed(2800000 + step)
     idx = torch.randint(len(base.images), (PEERS,), generator=cpu_rng)
@@ -77,10 +77,12 @@ def drift_backward(net, cnn, step, micro, history):
 
     drift_norm = grad_norm([p.grad for p in params])
     weak_norm = grad_norm(old)
-    if not (math.isfinite(weak_norm) and math.isfinite(drift_norm)) or (step == START + 1 and min(weak_norm, drift_norm) <= 0):
+    if not (math.isfinite(weak_norm) and math.isfinite(drift_norm)) or (fixed_weight is None and step == START + 1 and min(weak_norm, drift_norm) <= 0):
         raise FloatingPointError(f"Invalid gradient at {step}: weak={weak_norm}, drift={drift_norm}")
-    weight = (INITIAL_GRAD_RATIO * weak_norm / drift_norm if step == START + 1
-              else history[-1]["drift_lambda"])
+    weight = fixed_weight
+    if weight is None:
+        weight = (INITIAL_GRAD_RATIO * weak_norm / drift_norm if step == START + 1
+                  else history[-1]["drift_lambda"])
     for p, weak in zip(params, old):
         if p.grad is None:
             p.grad = weak
@@ -89,7 +91,7 @@ def drift_backward(net, cnn, step, micro, history):
         else:
             p.grad = weak.add_(p.grad, alpha=weight)
     ratio = weight * drift_norm / max(weak_norm, 1e-12)
-    if step == START + 1 or step % 100 == 0:
+    if step in (1, START + 1) or step % 100 == 0:
         print(f"drift step={step} peers={PEERS} lambda={weight:.5g} grad_ratio={ratio:.4g}", flush=True)
     return dict(drift_loss=value.item(), drift_lambda=weight, drift_grad_ratio=ratio)
 
