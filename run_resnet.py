@@ -417,7 +417,8 @@ def train_layer(layer, *, extra_backward=None, evaluate_checkpoint=evaluate, cal
         for pg in opt.param_groups:
             pg["lr"] = cfg["lr"] * min(1, step / max(1, cfg["warmup_steps"]))
         opt.zero_grad(set_to_none=True)
-        row = dict(step=step, diag_mse=diag_backward(net, batch, backward_bs))
+        row = dict(step=step, backward_micro=backward_bs, forward_micro=forward_bs,
+                   diag_mse=diag_backward(net, batch, backward_bs))
         if step > WARMUP:
             ramp = min(1, (step - WARMUP) / RAMP)
             active = {m: ramp * w / 4 for m, w in weights.items()}
