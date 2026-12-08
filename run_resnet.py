@@ -363,7 +363,7 @@ def native_groupnorm(module):
             native_groupnorm(child)
     return module
 
-def train_layer(layer, *, extra_backward=None, evaluate_checkpoint=evaluate):
+def train_layer(layer, *, extra_backward=None, evaluate_checkpoint=evaluate, calibrate_weights=calibrate):
     folder = OUT / layer
     folder.mkdir(exist_ok=True)
     latest = folder / "latest.pt"
@@ -386,6 +386,13 @@ def train_layer(layer, *, extra_backward=None, evaluate_checkpoint=evaluate):
     print(layer, "start =", start, "channels =", stats[0].shape[1], flush=True)
     milestones = set(EVAL_STEPS) | {STEPS}
     if start in milestones:
+        # Recover derived files if the previous run stopped just after committing latest.pt.
+        snapshot = folder / f"step_{start:06d}.pt"
+        if not snapshot.exists():
+            os.link(latest, snapshot)
+        table = folder / "training.csv"
+        pd.DataFrame(history).to_csv(table.with_suffix(".tmp"), index=False)
+        table.with_suffix(".tmp").replace(table)
         evaluate_checkpoint({"raw": net, "ema": ema}, folder, start)
     backward_bs, forward_bs = MICRO, FORWARD_MICRO
     for step in range(start + 1, STEPS + 1):
@@ -398,7 +405,7 @@ def train_layer(layer, *, extra_backward=None, evaluate_checkpoint=evaluate):
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
             cal_start = time.perf_counter()
-            weights = calibrate(net, cnn, stats, backward_bs, forward_bs)
+            weights = calibrate_weights(net, cnn, stats, backward_bs, forward_bs)
             print(layer, "calibration", round(time.perf_counter() - cal_start, 2), "s",
                   round(torch.cuda.max_memory_allocated()/2**30, 2), "GiB, lambda =", weights, flush=True)
         measure = step in (start + 1, WARMUP + 1, WARMUP + 2) or step % 100 == 0
@@ -437,7 +444,9 @@ def train_layer(layer, *, extra_backward=None, evaluate_checkpoint=evaluate):
             save_checkpoint(state, latest)
             if step in milestones:
                 save_checkpoint(state, folder / f"step_{step:06d}.pt")
-            pd.DataFrame(history).to_csv(folder / "training.csv", index=False)
+            table = folder / "training.csv"
+            pd.DataFrame(history).to_csv(table.with_suffix(".tmp"), index=False)
+            table.with_suffix(".tmp").replace(table)
         if step in milestones:
             opt.zero_grad(set_to_none=True)
             torch.cuda.reset_peak_memory_stats()
@@ -506,3 +515,4 @@ if __name__ == "__main__":
             train_layer(args.worker)
     else:
         launch(args.resume)
+
