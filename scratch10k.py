@@ -16,6 +16,7 @@ MILESTONES = (1000, 2000, 4000, 6000, 7000, 8000, 10000)
 DRIFT_WEIGHT = 0.012972
 LIMIT = 10 * 1024**3
 CUDA_OOM = 86
+MICRO_PAIRS = ((64, 128), (64, 64), (32, 64), (32, 32), (16, 32))
 
 
 def write_json(path, obj):
@@ -61,8 +62,9 @@ def train(arm):
     base.images = torch.load(base.data_file, map_location="cpu", weights_only=True)
     base.OUT = OUT / arm
     base.STEPS, base.EVAL_STEPS = MILESTONES[-1], MILESTONES
-    micro = int(os.environ.get("SCRATCH10K_BACK_MICRO", "16"))
-    base.MICRO, base.FORWARD_MICRO, base.MICRO_CANDIDATES = micro, 2 * micro, ()
+    back = int(os.environ.get("SCRATCH10K_BACK_MICRO", "16"))
+    forward = int(os.environ.get("SCRATCH10K_FORWARD_MICRO", str(2 * back)))
+    base.MICRO, base.FORWARD_MICRO, base.MICRO_CANDIDATES = back, forward, ()
     ref = torch.load(OUT / "reference_7k.pt", map_location="cpu", weights_only=True)
     sd = ref["sd"].to(base.dev)
     cnn = base.make_cnn("layer2")
@@ -90,7 +92,7 @@ def train(arm):
             tmp.replace(path)
         refresh_report(OUT)
 
-    print(f"{arm}: scratch seed={base.SEED}, end={base.STEPS}, micro={micro}/{2 * micro}", flush=True)
+    print(f"{arm}: scratch seed={base.SEED}, end={base.STEPS}, micro={back}/{forward}", flush=True)
     extra = partial(drift.drift_backward, fixed_weight=DRIFT_WEIGHT) if arm == "hybrid" else None
     base.train_layer("layer2", extra_backward=extra, evaluate_checkpoint=evaluate,
                      calibrate_weights=calibrate_weights)
@@ -147,23 +149,27 @@ def resized_pair():
     # The original experiment.json describes the initial conditions. Record each
     # execution configuration separately so the initial run can still be resumed.
     current = OUT / "micro_current.json"
-    micro = 64
+    first = MICRO_PAIRS[0]
     if current.exists():
-        micro = json.loads(current.read_text())["backward_micro"]
-    while True:
+        saved = json.loads(current.read_text())
+        first = (saved["backward_micro"], saved["forward_micro"])
+        # The previous 2-choice policy only wrote 16/32 after an OOM at 64/128.
+        if "candidates" not in saved and first == (16, 32):
+            first = (64, 64)
+    for back, forward in MICRO_PAIRS[MICRO_PAIRS.index(first):]:
         record = dict(utc=datetime.now(timezone.utc).isoformat(), effective_batch=1024,
-                      peers=64, backward_micro=micro, forward_micro=2*micro,
+                      peers=64, backward_micro=back, forward_micro=forward, candidates=MICRO_PAIRS,
                       allocator_gib=10, commit=os.environ["RESIZE_COMMIT"])
         write_json(current, record)
         with (OUT / "micro_changes.jsonl").open("a") as log:
             log.write(json.dumps(record) + "\n")
-        print(f"Resume both workers at micro {micro}/{2*micro} (effective batch 1024)", flush=True)
+        print(f"Resume both workers at micro {back}/{forward} (effective batch 1024)", flush=True)
         proc = subprocess.run([sys.executable, "-Bu", str(Path(__file__).resolve()), "pair"],
-                              env=dict(os.environ, SCRATCH10K_BACK_MICRO=str(micro)))
-        if proc.returncode != CUDA_OOM or micro == 16:
+                              env=dict(os.environ, SCRATCH10K_BACK_MICRO=str(back),
+                                       SCRATCH10K_FORWARD_MICRO=str(forward)))
+        if proc.returncode != CUDA_OOM or (back, forward) == MICRO_PAIRS[-1]:
             raise SystemExit(proc.returncode)
-        print("64/128 hit the CUDA memory limit. Resuming both at 16/32.", flush=True)
-        micro = 16
+        print(f"CUDA OOM at {back}/{forward}; trying the next pair for both arms.", flush=True)
 
 
 if __name__ == "__main__":
