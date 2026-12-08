@@ -2,8 +2,10 @@
 set -euo pipefail
 
 # The completed 7k pilot and the currently running scratch pair have distinct names.
-old=weakflow-scratch10k-gpu1
-new=weakflow-scratch10k-gpu1-m64
+original=weakflow-scratch10k-gpu1
+old=$original
+previous=weakflow-scratch10k-gpu1-m64
+new=weakflow-scratch10k-gpu1-micro-ladder
 repo=$(cd "$(dirname "$0")" && pwd)
 out=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/experiment"}}{{.Source}}{{end}}{{end}}' "$old")
 [[ -d "$out" ]] || { echo "Missing scratch experiment mount: $out" >&2; exit 1; }
@@ -14,6 +16,12 @@ case "$new_state" in
     running*) echo "Already running: $new"; exit 0 ;;
     "exited 0") echo "Completed: $out/comparison.csv"; exit 0 ;;
 esac
+# Pick the active predecessor whether or not the previous resizing command was run.
+previous_state=$(docker inspect -f '{{.State.Status}}' "$previous" 2>/dev/null || true)
+original_state=$(docker inspect -f '{{.State.Status}}' "$original")
+if [[ -n "$previous_state" && ( "$original_state" != running || "$previous_state" == running ) ]]; then
+    old=$previous
+fi
 old_state=$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$old")
 if [[ "$old_state" == "exited 0" && -s "$out/comparison.csv" && -z "$new_state" ]]; then
     echo "The original run already completed: $out/comparison.csv"
@@ -48,7 +56,7 @@ if [[ -z "$new_state" ]]; then
     fi
     # Reuse every existing mount, including /experiment and the read-only inputs.
     # Import the new runner and run_resnet from /resize; /app remains the original code.
-    docker create --init --name "$new" --gpus "device=$gpu" --volumes-from "$old" \
+    docker create --init --name "$new" --gpus "device=$gpu" --volumes-from "$original" \
         --user "$(id -u):$(id -g)" -e HOME=/tmp -e WEAKFLOW_REPO=/pinned \
         -e EXPERIMENT_COMMIT="$original_commit" -e RESIZE_COMMIT="$commit" -e OMP_NUM_THREADS=2 \
         -v "$code:/resize:ro" --entrypoint python "$image" -Bu /resize/scratch10k.py resize
