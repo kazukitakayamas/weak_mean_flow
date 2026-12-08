@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 
@@ -14,6 +15,7 @@ OUT = Path("/experiment")
 MILESTONES = (1000, 2000, 4000, 6000, 7000, 8000, 10000)
 DRIFT_WEIGHT = 0.012972
 LIMIT = 10 * 1024**3
+CUDA_OOM = 86
 
 
 def write_json(path, obj):
@@ -59,7 +61,8 @@ def train(arm):
     base.images = torch.load(base.data_file, map_location="cpu", weights_only=True)
     base.OUT = OUT / arm
     base.STEPS, base.EVAL_STEPS = MILESTONES[-1], MILESTONES
-    base.MICRO, base.FORWARD_MICRO, base.MICRO_CANDIDATES = 16, 32, ()
+    micro = int(os.environ.get("SCRATCH10K_BACK_MICRO", "16"))
+    base.MICRO, base.FORWARD_MICRO, base.MICRO_CANDIDATES = micro, 2 * micro, ()
     ref = torch.load(OUT / "reference_7k.pt", map_location="cpu", weights_only=True)
     sd = ref["sd"].to(base.dev)
     cnn = base.make_cnn("layer2")
@@ -87,7 +90,7 @@ def train(arm):
             tmp.replace(path)
         refresh_report(OUT)
 
-    print(f"{arm}: scratch seed={base.SEED}, end={base.STEPS}, micro=16/32", flush=True)
+    print(f"{arm}: scratch seed={base.SEED}, end={base.STEPS}, micro={micro}/{2 * micro}", flush=True)
     extra = partial(drift.drift_backward, fixed_weight=DRIFT_WEIGHT) if arm == "hybrid" else None
     base.train_layer("layer2", extra_backward=extra, evaluate_checkpoint=evaluate,
                      calibrate_weights=calibrate_weights)
@@ -122,6 +125,9 @@ def run_pair():
             for arm, process in list(workers.items()):
                 code = process.poll()
                 if code is not None:
+                    if code == CUDA_OOM:
+                        print(f"{arm}: CUDA OOM; stopping the paired workers", flush=True)
+                        raise SystemExit(CUDA_OOM)
                     if code:
                         raise RuntimeError(f"{arm} exited {code}. See {arm}/worker.log")
                     del workers[arm]
@@ -137,13 +143,43 @@ def run_pair():
     refresh_report(OUT)
 
 
+def resized_pair():
+    # The original experiment.json describes the initial conditions. Record each
+    # execution configuration separately so the initial run can still be resumed.
+    current = OUT / "micro_current.json"
+    micro = 64
+    if current.exists():
+        micro = json.loads(current.read_text())["backward_micro"]
+    while True:
+        record = dict(utc=datetime.now(timezone.utc).isoformat(), effective_batch=1024,
+                      peers=64, backward_micro=micro, forward_micro=2*micro,
+                      allocator_gib=10, commit=os.environ["RESIZE_COMMIT"])
+        write_json(current, record)
+        with (OUT / "micro_changes.jsonl").open("a") as log:
+            log.write(json.dumps(record) + "\n")
+        print(f"Resume both workers at micro {micro}/{2*micro} (effective batch 1024)", flush=True)
+        proc = subprocess.run([sys.executable, "-Bu", str(Path(__file__).resolve()), "pair"],
+                              env=dict(os.environ, SCRATCH10K_BACK_MICRO=str(micro)))
+        if proc.returncode != CUDA_OOM or micro == 16:
+            raise SystemExit(proc.returncode)
+        print("64/128 hit the CUDA memory limit. Resuming both at 16/32.", flush=True)
+        micro = 16
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("role", choices=("pair", "reference", *ARMS))
+    parser.add_argument("role", choices=("pair", "resize", "reference", *ARMS))
     role = parser.parse_args().role
     if role == "pair":
         run_pair()
+    elif role == "resize":
+        resized_pair()
     elif role == "reference":
         prepare_reference()
     else:
-        train(role)
+        import torch
+        try:
+            train(role)
+        except torch.cuda.OutOfMemoryError as exc:
+            print(f"{role}: CUDA OOM: {exc}", flush=True)
+            raise SystemExit(CUDA_OOM) from exc
