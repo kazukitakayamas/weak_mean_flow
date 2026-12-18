@@ -1,4 +1,4 @@
-"""CIFAR-10で弱形式MeanFlowのResNet18 layer2とlayer3を比較する。"""
+"""固定したResNet18 layer2を使い、CIFAR-10で弱形式MeanFlowを学習・評価する。"""
 
 
 from pathlib import Path
@@ -7,23 +7,21 @@ from functools import cache
 from unittest.mock import patch
 import argparse
 import fcntl
-import subprocess
 import tempfile
 import hashlib
 import json
 import os
-import sys
 import time
 
 ROOT = Path("/workspace/WeakMeanFlow")
 OUTPUT_ROOT = Path(os.environ.get("WEAKFLOW_OUTPUT_ROOT", str(ROOT / "weak_study")))
 SEED = 42
-GPU_FOR_LAYER = {"layer2": 0, "layer3": 1}
+LAYER = "layer2"
 STEPS = 7000
-EVAL_STEPS = (2000, 4000, 5000, 7000)
+EVAL_STEPS = (2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 13000, 14000, 15000, 16000, 17000, 18000, 19000, 20000)
 BATCH, N_POS = 1024, 64
-MICRO, FORWARD_MICRO = 16, 32
-MICRO_CANDIDATES = ((8, 16), (16, 32), (32, 64), (64, 128))
+MICRO, FORWARD_MICRO = 128, 256
+MICRO_CANDIDATES = ((8, 16), (16, 32), (32, 64), (64, 128),  (128, 128),  (128, 256), (256, 256))
 WARMUP, RAMP = 500, 500
 TARGET = {"H": 0.35, "L": 0.35, "LOW": 0.30}
 CAL_BATCHES, CAL_REPEATS = 32, 3
@@ -34,11 +32,7 @@ NFES = (1, 2, 4, 8, 16)
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 os.environ["HF_HOME"] = str(ROOT / "cache/huggingface")
 os.environ["TORCH_HOME"] = str(ROOT / "cache/torch")
-REV = "c4530dab4f723b91a520703021854da2b3f4b308"
-REPO = Path(os.environ.get("WEAKFLOW_REPO", Path(__file__).resolve().parent)).resolve()
-if not (REPO / "configs/weak_logitnormal_w20.yaml").is_file():
-    raise SystemExit("固定版リポジトリの場所を環境変数 WEAKFLOW_REPO に指定してください。")
-sys.path.insert(0, str(REPO))
+REPO = Path(__file__).resolve().parent
 
 
 # データと区間のサンプリング
@@ -59,9 +53,15 @@ from weakflow.time_sampling import bc, draw_comparison_batch
 if not torch.cuda.is_available():
     raise SystemExit("CUDA GPUが利用できません。PyTorch環境とGPUの割り当てを確認してください。")
 dev = torch.device("cuda")
-cfg = yaml.safe_load((REPO / "configs/weak_logitnormal_w20.yaml").read_text())
+source = yaml.safe_load((REPO / "configs/weak_logitnormal_w20.yaml").read_text())
+cfg = {key: source[key] for key in (
+    "model", "lr", "betas", "warmup_steps",
+    "time_mean", "time_std", "norm_p", "norm_eps",
+)}
 cfg["batch_size"] = BATCH
-settings = dict(revision=REV, seed=SEED, batch=BATCH, positions=N_POS, warmup=WARMUP,
+settings = dict(baseline_commit="2401674c09223a2891a3ff1fa28f2faa1cd00825",
+                layer=LAYER, steps=STEPS, eval_steps=EVAL_STEPS, nfes=NFES,
+                seed=SEED, batch=BATCH, positions=N_POS, warmup=WARMUP,
                 ramp=RAMP, targets=TARGET, feature_batches=CAL_BATCHES, repeats=CAL_REPEATS,
                 ema=EMA_DECAY, fid_n=FID_N, fid_bs=FID_BS, config=cfg)
 run_key = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:12]
@@ -81,7 +81,7 @@ def prepare_inputs():
         dataset = load_dataset("uoft-cs/cifar10", split="train")
         data = torch.from_numpy(np.stack([np.asarray(im) for im in dataset["img"]])).permute(0, 3, 1, 2).contiguous()
         save_checkpoint(data, data_file)
-    # 初回ダウンロードを親で済ませ、2ワーカーの同時書き込みを避ける。
+    # 学習開始前にResNet18とFIDの重みを準備する。
     from torchmetrics.image.fid import FrechetInceptionDistance
     ResNet18_Weights.IMAGENET1K_V1.get_state_dict(progress=True, check_hash=True)
     FrechetInceptionDistance(normalize=True, reset_real_features=False)
@@ -334,7 +334,7 @@ def evaluate(models, folder, step):
     if all((name, nfe) in done for name in models for nfe in NFES):
         return
     metric = real_fid().to(dev)
-    # 固定版リポジトリのFIDにも、画像保存と同じ生成関数を使う。
+    # FIDと画像保存で同じ生成関数を使う。
     with patch.object(evaluation, "generate", generate):
         for name, model in models.items():
             for nfe in NFES:
@@ -352,7 +352,7 @@ def evaluate(models, folder, step):
     metric.cpu()  # 通常学習中はInceptionをGPUに常駐させない
 
 
-# 層ごとの学習
+# 学習
 def native_groupnorm(module):
     for name, child in module.named_children():
         if isinstance(child, GroupNorm):
@@ -443,64 +443,31 @@ def train_layer(layer):
             print("FID peak", round(torch.cuda.max_memory_allocated()/2**30, 2), "GiB", flush=True)
 
 
-def launch(resume):
-    if torch.cuda.device_count() < 2:
-        raise SystemExit("GPUが2枚見える環境で起動してください。Dockerの場合は --gpus all を指定します。")
-    base = OUTPUT_ROOT / "resnet_depth_gpu_v1" / run_key
-    if resume is None:
-        base.mkdir(parents=True, exist_ok=True)
-        run_dir = Path(tempfile.mkdtemp(prefix="beignet1_", dir=base)).resolve()
-        (run_dir / "settings.json").write_text(json.dumps(settings, indent=2))
-    else:
-        run_dir = resume.resolve()
-        if json.loads((run_dir / "settings.json").read_text()) != json.loads(json.dumps(settings)):
-            raise SystemExit("再開先の学習設定が一致しません。")
-    print("実験ディレクトリ:", run_dir, flush=True)
-    ROOT.mkdir(parents=True, exist_ok=True)
-    with (ROOT / "cache-prepare.lock").open("a") as cache_lock:
-        fcntl.flock(cache_lock, fcntl.LOCK_EX)
-        prepare_inputs()
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    procs = []
-    try:
-        for layer, idx in GPU_FOR_LAYER.items():
-            device = visible.split(",")[idx].strip() if visible else str(idx)
-            folder = run_dir / layer
-            folder.mkdir(exist_ok=True)
-            log_path = folder / "worker.log"
-            print(f"GPU {idx} ({torch.cuda.get_device_name(idx)}) → {layer} | {log_path}", flush=True)
-            with log_path.open("a") as log:
-                procs.append(subprocess.Popen(
-                    [sys.executable, "-u", str(Path(__file__).resolve()), "--worker", layer, "--run-dir", str(run_dir)],
-                    env=dict(os.environ, CUDA_VISIBLE_DEVICES=device),
-                    stdout=log, stderr=subprocess.STDOUT,
-                ))
-        failed = {layer: code for layer, proc in zip(GPU_FOR_LAYER, procs) if (code := proc.wait()) != 0}
-        if failed:
-            raise SystemExit(f"終了コード {failed}。該当層の worker.log を確認してください。")
-    finally:
-        for proc in procs:
-            if proc.poll() is None:
-                proc.terminate()
-        for proc in procs:
-            proc.wait()
-    tables = [pd.read_csv(p) for p in sorted(run_dir.glob("layer*/eval/step_*/fid.csv"))]
-    if tables:
-        print(pd.concat(tables).pivot(index=["step", "weight", "nfe"], columns="layer", values="FID"))
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--resume", type=Path, help="研究室で作成した実験ディレクトリを明示して再開")
-    parser.add_argument("--worker", choices=GPU_FOR_LAYER, help=argparse.SUPPRESS)
-    parser.add_argument("--run-dir", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--resume", type=Path, help="settings.json がある実験ディレクトリ")
     args = parser.parse_args()
-    if args.worker:
-        OUT = args.run_dir
-        with (OUT / args.worker / "worker.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            print(f"{args.worker}: {torch.cuda.get_device_name(0)} | torch {torch.__version__} | CUDA {torch.version.cuda}", flush=True)
-            images = torch.load(data_file, map_location="cpu", weights_only=True)
-            train_layer(args.worker)
+
+    if args.resume is None:
+        base = OUTPUT_ROOT / "resnet18_layer2" / run_key
+        base.mkdir(parents=True, exist_ok=True)
+        OUT = Path(tempfile.mkdtemp(prefix="run_", dir=base)).resolve()
+        (OUT / "settings.json").write_text(json.dumps(settings, indent=2))
     else:
-        launch(args.resume)
+        OUT = args.resume.resolve()
+        if json.loads((OUT / "settings.json").read_text()) != json.loads(json.dumps(settings)):
+            raise SystemExit("再開先の学習設定が一致しません。")
+        if not (OUT / LAYER / "latest.pt").is_file():
+            raise SystemExit("再開用の layer2/latest.pt がありません。")
+
+    print("実験ディレクトリ:", OUT, flush=True)
+    print("GPU:", torch.cuda.get_device_name(0), flush=True)
+    ROOT.mkdir(parents=True, exist_ok=True)
+    (OUT / LAYER).mkdir(exist_ok=True)
+    with (OUT / LAYER / "worker.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with (ROOT / "cache-prepare.lock").open("a") as cache_lock:
+            fcntl.flock(cache_lock, fcntl.LOCK_EX)
+            prepare_inputs()
+        images = torch.load(data_file, map_location="cpu", weights_only=True)
+        train_layer(LAYER)
