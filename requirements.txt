@@ -3,3 +3,5 @@ PyYAML
 Pillow
 torchmetrics[image]
 torch-fidelity
+pandas==2.2.3
+datasets==3.6.0
