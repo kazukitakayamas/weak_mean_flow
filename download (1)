@@ -1,0 +1,2 @@
+* text eol=lf
+runtime/models/*.py whitespace=-blank-at-eol,-blank-at-eof
