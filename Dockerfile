@@ -1,13 +1,45 @@
-FROM python:3.11-slim
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 \
-    HOME=/cache TORCH_HOME=/cache/torch MPLCONFIGDIR=/cache/matplotlib \
-    NVIDIA_DRIVER_CAPABILITIES=compute,utility
-WORKDIR /app/runtime
-RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 ca-certificates && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir numpy==1.26.4 pillow==11.2.1 && \
-    pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu118 torch==2.7.1+cu118 torchvision==0.22.1+cu118 && \
-    pip install --no-cache-dir pandas==2.2.3 matplotlib==3.10.3 torchmetrics==1.7.4 torch-fidelity==0.3.0 tqdm==4.67.1 && pip check
-COPY runtime/ /app/runtime/
-COPY weak_v0.py /app/
-RUN python -c "import core,train,measure,report,torchmetrics" && python verify.py && python ../weak_v0.py --check
-CMD ["python", "../weak_v0.py", "--help"]
+FROM pytorch/pytorch:2.5.1-cuda12.1-cudnn9-runtime
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    TORCH_HOME=/cache/torch \
+    XDG_CACHE_HOME=/cache
+
+WORKDIR /workspace/weak_mean_flow
+
+# ライブラリのインストールに必要なファイル
+COPY requirements.txt constraints-docker.txt /opt/weakflow/
+
+# CUDA 12.1用のPyTorch・torchvisionを明示する
+RUN python -m pip install --no-cache-dir \
+    --index-url https://download.pytorch.org/whl/cu121 \
+    "torch==2.5.1" \
+    "torchvision==0.20.1"
+
+# 今回の実験に必要な追加ライブラリ
+RUN python -m pip install --no-cache-dir \
+    --force-reinstall \
+    --no-deps \
+    --only-binary=:all: \
+    "ninja==1.11.1.3"
+
+# 今回の実験に必要な追加ライブラリ
+RUN python -m pip install --no-cache-dir \
+    -c /opt/weakflow/constraints-docker.txt \
+    -r /opt/weakflow/requirements.txt \
+    && python -m pip check
+
+# ビルド時にはGPUを使わず、importとバージョンを確認する
+RUN python -c \
+    "import torch, torchvision; \
+    assert torch.__version__.split('+')[0] == '2.5.1'; \
+    assert torchvision.__version__.split('+')[0] == '0.20.1'; \
+    assert torch.version.cuda == '12.1'; \
+    print('torch:', torch.__version__); \
+    print('torchvision:', torchvision.__version__)"
+
+# 実際に導入された依存関係も記録する
+RUN python -m pip freeze > /opt/weakflow/environment.txt
+
+# コンテナを起動した状態で維持する
+CMD ["sleep", "infinity"]
