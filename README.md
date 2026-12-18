@@ -2,6 +2,56 @@
 
 CIFAR-10を用いた弱形式Mean Flowの学習・画像生成・FID評価を行う。
 
+## ResNet18 layer2 を用いた初期実験
+
+1 回の推論でノイズから画像を生成したとき、同じモデルを複数回使った場合と
+どれだけ品質に差があるかを測る。学習と評価には `run_resnet.py` を使う。
+元の実装は [2401674c](https://github.com/kazukitakayamas/weak_mean_flow/blob/2401674c09223a2891a3ff1fa28f2faa1cd00825/run_resnet.py) にある。
+
+- 生成器は MeanFlowNet。固定した ResNet18 は学習時の試験関数に使う。
+  ReLU を SiLU に、MaxPool を AvgPool に置き換え、layer2 の出力を標準化する。
+  方向微分の JVP は固定 CNN にのみ使う。生成器には使わない。
+- バッチ 1,024 のうち 512 件を対角損失に使う。残りは r = 0 と
+  r を [0, 0.9) で一様に選ぶ群に 256 件ずつ分け、各群で t を [r, 1) から引く。
+- 最初の 500 更新は対角損失のみ。その後 500 更新で弱損失を立ち上げる。
+  H は RGB 高域、L は layer2、LOW は RGB 中低域。各項の重みは勾配ノルムで校正する。
+- seed は 42。7,000 更新のうち 2,000 / 4,000 / 5,000 / 7,000 で
+  raw と EMA（減衰率の上限 0.999）を評価する。各条件で 10,000 枚を生成し、
+  CIFAR-10 訓練画像 50,000 枚に対する FID を 1 / 2 / 4 / 8 / 16 NFE で記録する。
+  これらの条件は Python 側で定義している。下の旧実験用 YAML の値とは異なる。
+
+### Docker で実行する
+
+Linux のリポジトリ直下で、空いている GPU を 1 枚指定する。以下は GPU 0 の例。
+初回は CIFAR-10 と重みの取得にネットワーク接続が必要。
+既存の `data/cifar10_train_uint8.pt` と `cache/` があれば、両方が入っている
+ディレクトリを `STORE` に指定して再利用できる。
+
+```bash
+STORE="$HOME/weak_mean_flow_storage/resnet18"
+mkdir -p "$STORE"
+docker build -t weak-mean-flow:layer2 .
+docker run --rm --gpus device=0 --user "$(id -u):$(id -g)" \
+  -e HOME=/workspace/WeakMeanFlow \
+  -v "$PWD:/workspace/weak_mean_flow:ro" \
+  -v "$STORE:/workspace/WeakMeanFlow" \
+  weak-mean-flow:layer2 python -u run_resnet.py
+```
+
+毎回、新しい実験ディレクトリを作る。ホスト側では
+`$STORE/weak_study/resnet18_layer2/<設定ハッシュ>/run_*/` に保存される。
+
+- `settings.json` に実験条件を記録する。
+- `layer2/training.csv` と `layer2/latest.pt` を 250 更新ごとに保存する。
+- 評価時には `layer2/step_XXXXXX.pt` と `layer2/eval/step_XXXXXX/` 以下の
+  `fid.csv`、固定ノイズで生成した画像を保存する。
+
+この版の実験を再開するには、上のコマンドの末尾に
+`--resume <起動時に表示されたコンテナ内の実験ディレクトリ>` を付ける。
+`settings.json` と `layer2/latest.pt` が必要。ログは標準出力に表示する。
+
+## 過去の実験（train.py）
+
 Colabで20,000更新から長区間の割合を変える実験は [実行セル・数式とコードの対応](docs/long_interval.md) を参照。
 
 以下の手順は、研究室サーバーに以下を準備済みであることを前提とする。
