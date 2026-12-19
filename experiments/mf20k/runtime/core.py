@@ -1,8 +1,9 @@
-"""Paired CIFAR-10 updates. Original v0 modules in models/, provenance in README."""
+"""Weak G(r,t) for arm=weak. The mf and uniform layer2 objectives are unchanged."""
 
 import math
 import statistics
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -176,7 +177,29 @@ def score(t):
     return ((2 * a - 1 - (torch.logit(a) + 2) / 4) / (a * (1 - a))).to(t.dtype)
 
 
-def coeffs(group, pos, cnn, stats, uniform):
+class CenteredG(NamedTuple):
+    # The first field is dk/dF for collect() and its manual U-statistic gradient.
+    dk_dF: torch.Tensor
+    interval: torch.Tensor
+    upper: None = None
+
+
+def as_centered_g(base, t, r):
+    """Build G coefficients for sorted logit-normal times, with r held fixed.
+
+    base[0] = (D_t + score(t)) applied to [psi, (2t-1)psi].
+    D_t r = 0, so multiplying by (2r-1) needs no second CNN JVP.
+    """
+    a, _, upper = base
+    if upper is not None:
+        raise ValueError("Centered G here assumes the v0 time density.")
+    b = (2 * r - 1)[:, None, None]
+    # Basis order: 1, 2t-1, 2r-1, (2r-1)(2t-1).
+    # k = A * (G - z_r), G = z_t - F, hence dk/dF = -A.
+    return CenteredG(torch.cat([-a, -b * a], dim=1), (t - r)[:, None, None])
+
+
+def coeffs(group, pos, cnn, stats, uniform, *, legacy_probe=False):
     z, y, t, r, e, _ = group
     grid = pixel_grid(pos)
 
@@ -207,7 +230,8 @@ def coeffs(group, pos, cnn, stats, uniform):
         if uniform:
             length = (1 - r)[:, None, None]
             return length * a, length * p, -torch.cat([he, he], 1)
-        return a + s * p, p, None
+        base = (a + s * p, p, None)
+        return base if legacy_probe else as_centered_g(base, t, r)
 
     return dict(H=timed(*high), L=timed(*feats), LOW=timed(*low))
 
@@ -221,6 +245,15 @@ def field(net, g, pos, upper, seed):
 
 
 def residual(c, fi, yp, fu):
+    if isinstance(c, CenteredG):
+        # G - z_r = (z_t - F) - (z_t - (t-r)y). Avoid subtracting close images.
+        # z_r is constant along the interpolation at fixed r. The centered field
+        # vanishes at t=r, and the logit-normal density vanishes at t=1.
+        if fu is not None:
+            raise ValueError("Unexpected upper endpoint in v0 G.")
+        g_minus_zr = c.interval * yp - fi
+        return -c.dk_dF[:, :, None] * g_minus_zr[:, None]
+    # Original F for the common held-out v0 probe and uniform layer2 arm.
     a, p, b = c
     k = a[:, :, None] * fi[:, None] + p[:, :, None] * yp[:, None]
     return k if b is None else k + b[:, :, None] * fu[:, None]
@@ -251,12 +284,12 @@ def collect(net, g, pos, cnn, stats, micro, uniform, seed):
     parts = []
     for sub, key, c, fi, yp, fu in blocks:
         grads = {}
-        for name, (a, _p, b) in c.items():
+        for name, (dk_dF, _aux, b) in c.items():
             k = residual(c[name], fi, yp, fu).double()
             s = sums[name]
             delta = 2 * (s - k) / (n * (n - 1) * s.numel())
             grads[name] = [
-                (delta * f[:, :, None]).sum(1).float() for f in ([a, b] if uniform else [a])
+                (delta * f[:, :, None]).sum(1).float() for f in ([dk_dF, b] if uniform else [dk_dF])
             ]
         parts.append((sub, key, grads, fi, fu))
     return parts, values
