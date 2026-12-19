@@ -1,4 +1,4 @@
-"""Reproduce weak/seed_0 with the original step-zero calibration and v2 microbatch."""
+"""Weak G(r,t), seed 0. Use a fresh output root, separate from the original F run."""
 import argparse
 import hashlib
 import json
@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 RUNTIME = Path(__file__).resolve().parent / "runtime"
-CODE = "3425817ee4cb1ef177746749bf5e3c600cbcfed6f820b57a627e993b25d5af8c"
+CODE = "f899dbe84e837c512a29e1eabcdecd900abc7a8e9615beceabe9d020380c171d"
 CALIBRATION_MICRO = 32
 TRAIN_MICRO = 128
 HISTORY = [dict(first_step=1, old=CALIBRATION_MICRO, new=TRAIN_MICRO)]
@@ -57,6 +57,7 @@ def run(args):
         return calibrate(net, cnn, stats, draw_fn, CALIBRATION_MICRO, uniform, repeats)
 
     args.arm, args.seed, args.micro, args.fid = "weak", 0, TRAIN_MICRO, 50000
+    print("Weak G(r,t): H/L/LOW, centered G-z_r, four time bases", flush=True)
     group = "smoke" if args.smoke else "experiments"
     folder = args.out / group / "seed_0" / args.arm
     folder.mkdir(parents=True, exist_ok=True)
@@ -70,6 +71,11 @@ def run(args):
                        ("settings.json", "latest.pt", "train.jsonl")):
                     raise SystemExit("Existing weak run. Use --resume or another --out.")
                 # Only override initialization. The original trainer controls every update.
+                train.dump(folder / "weak_form.json", dict(
+                    form="G - z_r", basis=["1", "2t-1", "2r-1", "(2t-1)(2r-1)"],
+                    common_probe="heldout_U_* (original F)", g_probe="heldout_U_G_rt_*",
+                    code=CODE,
+                ))
                 train.dump(folder / "micro_history.json", HISTORY)
                 train.calibrate = calibrate_at_32
         try:
