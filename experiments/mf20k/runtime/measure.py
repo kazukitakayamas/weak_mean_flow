@@ -126,8 +126,8 @@ class FID:
 
 @torch.no_grad()
 def weak_probe(net, test, seed, micro, device, cnn, stats):
-    """One fixed v0 off-diagonal U-statistic on unseen images, common to every arm."""
-    from core import coeffs, residual, select
+    """Keep the old v0 F probe and add a separate G(r,t) probe on identical inputs."""
+    from core import as_centered_g, coeffs, residual, select
 
     was = net.training
     net.eval()
@@ -142,10 +142,13 @@ def weak_probe(net, test, seed, micro, device, cnn, stats):
     for i in batches(len(x), micro):
         sub = (z[i], e[i] - x[i], t[i], r[i], e[i], None)
         fi = (t[i] - r[i])[:, None, None] * select(u(net, z[i], t[i], r[i], None), pos)
-        for k, v in coeffs(sub, pos, cnn, stats, False).items():
-            q = residual(v, fi, select(sub[1], pos), None).double()
-            sums[k] = sums.get(k, 0) + q.sum(0)
-            ss[k] = ss.get(k, 0) + q.square().sum()
+        yp = select(sub[1], pos)
+        base = coeffs(sub, pos, cnn, stats, False, legacy_probe=True)
+        for k, v in base.items():
+            for name, c in ((k, v), ("G_rt_" + k, as_centered_g(v, t[i], r[i]))):
+                q = residual(c, fi, yp, None).double()
+                sums[name] = sums.get(name, 0) + q.sum(0)
+                ss[name] = ss.get(name, 0) + q.square().sum()
     net.train(was)
     n = len(x)
     return {
