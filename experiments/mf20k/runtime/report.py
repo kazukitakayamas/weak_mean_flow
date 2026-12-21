@@ -156,6 +156,32 @@ def _report(root, dest):
             "weak_" + kind,
             kind,
         )
+        panel(
+            "probes",
+            [
+                ("heldout_U_G_rt_H", "G / RGB high"),
+                ("heldout_U_G_rt_L", "G / Layer2"),
+                ("heldout_U_G_rt_LOW", "G / RGB low"),
+
+                ("heldout_U_K_H", "Kernel / RGB high"),
+                ("heldout_U_K_L", "Kernel / Layer2"),
+                ("heldout_U_K_LOW", "Kernel / RGB low"),
+            ],
+            "weak_kernel_" + kind,
+            kind,
+        )
+
+        panel(
+            "probes",
+            [
+                ("point", "Interior identity residual"),
+                ("point_01_diag", "Endpoint identity residual"),
+                ("gap16", "1 vs 16 NFE MSE"),
+                ("diversity", "Pixel variance ratio"),
+            ],
+            "endpoint_" + kind,
+            kind,
+        )
         for name in ["diag", "point", "split"]:
             panel(
                 "probes",
