@@ -100,6 +100,69 @@ def test(device):
     logf = -0.5 * ((torch.logit(a) + 2) / 2) ** 2 - a.log() - torch.log1p(-a)
     torch.testing.assert_close(score(a), torch.autograd.grad(logf.sum(), a)[0])
     assert lr(1) == 1e-8 and abs(lr(10001) - 0.0006) < 1e-12
+
+    from core import time_matrix, kernel_u
+
+    t = torch.tensor(
+        [.3, .55, .87, .99],
+        dtype=torch.double,
+        device=device,
+    )
+
+    r = t / 3
+
+    A = torch.randn(
+        4, 5, 7,
+        dtype=t.dtype,
+        device=device,
+    )
+
+    P = torch.randn_like(A)
+
+    F = torch.randn(
+        4, 3, 7,
+        dtype=t.dtype,
+        device=device,
+        requires_grad=True,
+    )
+
+    M = time_matrix(t, r, use_is=True)
+
+    # 行列の対称性
+    torch.testing.assert_close(M, M.T)
+
+    n = len(t)
+
+    # 同一標本の項が除外されているか
+    for block in (
+        M[:n, :n],
+        M[:n, n:],
+        M[n:, :n],
+        M[n:, n:],
+    ):
+        torch.testing.assert_close(
+            block.diagonal(),
+            torch.zeros_like(t),
+        )
+
+    # R = h*y - F の定数部分を0として確認
+    val, grad = kernel_u(M, -F, A, P)
+
+    expected_grad = torch.autograd.grad(
+        val, F
+    )[0]
+
+    torch.testing.assert_close(
+        grad,
+        expected_grad,
+        rtol=1e-8,
+        atol=1e-10,
+    )
+
+    print(
+        "Kernel gradient max error",
+        (grad - expected_grad).abs().max().item(),
+    )
     print("PASS")
 
 
