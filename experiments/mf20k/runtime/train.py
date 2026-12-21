@@ -181,10 +181,15 @@ def train_arm(args, folder):
     )
     ref = FID(images, device) if fid_n and start < end else None
 
-    def caldraw(i, size, salt):
+    def caldraw(i, size, salt, *, proposal=False):
         key = seed * 1000003 + salt + i
-        idx = torch.randint(len(images), (size,), generator=torch.Generator().manual_seed(key))
-        return draw(images, idx, key, device, arm)
+        idx = torch.randint(
+            len(images),
+            (size,),
+            generator=torch.Generator().manual_seed(key),
+        )
+
+        return draw(images, idx, key, device, arm, proposal=proposal,)
 
     if arm != "mf" and stats is None:
         stats = statistics_cnn(cnn, lambda i: caldraw(i, min(128, n), 731300), 1 if tiny else 32)
@@ -192,7 +197,7 @@ def train_arm(args, folder):
             net,
             cnn,
             stats,
-            lambda i: caldraw(i, n, 883000),
+            lambda i: caldraw(i, n, 883000, proposal=True),
             micro,
             arm == "layer2",
             1 if tiny else 3,
@@ -269,7 +274,7 @@ def train_arm(args, folder):
             last_epoch = epoch
         key = seed * 1000000007 + step * 20000
         idx = order[n * j : n * (j + 1)]
-        batch = draw(images, idx, key, device, arm)
+        batch = draw(images, idx, key, device, arm, proposal=True,)
         opt.param_groups[0]["lr"] = lr(step)
         row = update_grad(net, batch, arm, cnn, stats, weights, micro, key + 100, detail)
         if not bool(torch.isfinite(row["grad"]) & torch.isfinite(row["objective"])):
