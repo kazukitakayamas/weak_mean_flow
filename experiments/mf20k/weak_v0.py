@@ -57,7 +57,12 @@ def run(args):
         return calibrate(net, cnn, stats, draw_fn, CALIBRATION_MICRO, uniform, repeats)
 
     args.arm, args.seed, args.micro, args.fid = "weak", 0, TRAIN_MICRO, 50000
-    print("Weak G(r,t): H/L/LOW, centered G-z_r, four time bases", flush=True)
+    print(
+        "Weak G(r,t): H/L/LOW, "
+        "fixed polynomial + RBF time kernel, "
+        "importance sampling",
+        flush=True,
+    )
     group = "smoke" if args.smoke else "experiments"
     folder = args.out / group / "seed_0" / args.arm
     folder.mkdir(parents=True, exist_ok=True)
@@ -71,11 +76,38 @@ def run(args):
                        ("settings.json", "latest.pt", "train.jsonl")):
                     raise SystemExit("Existing weak run. Use --resume or another --out.")
                 # Only override initialization. The original trainer controls every update.
-                train.dump(folder / "weak_form.json", dict(
-                    form="G - z_r", basis=["1", "2t-1", "2r-1", "(2t-1)(2r-1)"],
-                    common_probe="heldout_U_* (original F)", g_probe="heldout_U_G_rt_*",
-                    code=CODE,
-                ))
+                from core import MIX, SHIFT, ELL, LAMBDA_K
+
+                train.dump(
+                    folder / "weak_form.json",
+                    dict(
+                        form="G - z_r",
+
+                        basis=[
+                            "1",
+                            "2t-1",
+                            "2r-1",
+                            "(2t-1)(2r-1)",
+                        ],
+
+                        time_kernel="polynomial4_plus_rbf",
+
+                        kernel_length=ELL,
+                        kernel_weight=LAMBDA_K,
+
+                        importance_sampling=True,
+                        proposal_mix=MIX,
+                        proposal_shift=SHIFT,
+
+                        target_distribution="v0_logit_normal",
+
+                        common_probe="heldout_U_*",
+                        g_probe="heldout_U_G_rt_*",
+                        kernel_probe="heldout_U_K_*",
+
+                        code=CODE,
+                    ),
+                )
                 train.dump(folder / "micro_history.json", HISTORY)
                 train.calibrate = calibrate_at_32
         try:
