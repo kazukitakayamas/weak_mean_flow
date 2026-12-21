@@ -52,24 +52,82 @@ def batches(n, m):
     return [slice(i, min(n, i + m)) for i in range(0, n, m)]
 
 
-def draw(images, idx, seed, device, arm):
+
+MIX = 0.10
+SHIFT = 4.0
+ELL = 0.25
+LAMBDA_K = 1.0
+
+
+def proposal_times(t, r, idx):
+    pick = idx[torch.rand(len(idx), device=t.device) < MIX]
+
+    keep = torch.rand(len(pick), device=t.device) < 0.5
+
+    # ソート済みの2時刻から一方をランダムに残す
+    a = torch.where(keep, t[pick], r[pick])
+
+    # もう一方をノイズ側の分布から引く
+    b = torch.sigmoid(
+        SHIFT + 2 * torch.randn_like(a, dtype=torch.float64)
+    ).to(t)
+
+    if not bool(((b > 0) & (b < 1) & (a != b)).all()):
+        raise FloatingPointError("Invalid off-diagonal pair")
+
+    t[pick], r[pick] = torch.maximum(a, b), torch.minimum(a, b)
+
+
+def importance(t, r):
+    delta = (SHIFT + 2) / 2
+
+    def ratio(v):
+        x = (torch.logit(v.double()) + 2) / 2
+        return torch.exp(delta * x - 0.5 * delta**2)
+
+    return 1 / (1 - MIX + MIX * (ratio(t) + ratio(r)) / 2)
+    
+
+def draw(images, idx, seed, device, arm, *, proposal=False):
     torch.manual_seed(seed)
+
     x = images[idx].to(device).float() / 255
-    x = torch.where(bc(torch.rand(len(x), device=device) < 0.5), x.flip(-1), x)
+
+    x = torch.where(
+        bc(torch.rand(len(x), device=device) < 0.5),
+        x.flip(-1),
+        x,
+    )
+
     x, labels = AUG(2 * x - 1)
     e = torch.randn_like(x)
+
+    # 元のMeanFlowと共通の時刻抽出
     t, r = sample_two_timesteps(V0, len(x), device)
+
     pos = torch.randperm(1024, device=device)[:64]
+
     d = (r == t).nonzero().flatten()
     o = (r != t).nonzero().flatten()
+
     if not len(d) or len(o) < 4:
         raise RuntimeError("Insufficient diagonal/off-diagonal draws")
+
     groups = [o]
+
+    # 新しい弱形式の学習・校正にのみ適用
+    if arm == "weak" and proposal:
+        proposal_times(t, r, o)
+
+    # 過去の一様分布実験は維持
     if arm == "layer2":
         groups = list(o.chunk(2))
+
         r[groups[0]] = 0
         r[groups[1]] = 0.9 * torch.rand_like(r[groups[1]])
+
         t[o] = r[o] + (1 - r[o]) * torch.rand_like(t[o])
+
     z = (1 - bc(t)) * x + bc(t) * e
 
     def take(i):
@@ -259,6 +317,192 @@ def residual(c, fi, yp, fu):
     return k if b is None else k + b[:, :, None] * fu[:, None]
 
 
+def time_matrix(t, r, use_is):
+    """
+    時間カーネルと解析微分をまとめた行列。
+
+    上段左  K
+    上段右  dK/dt_j
+    下段左  dK/dt_i
+    下段右  d²K/dt_i dt_j
+    """
+    t, r = t.double(), r.double()
+
+    a = 2 * t - 1
+    b = 2 * r - 1
+
+    # 既存の4時間基底のカーネル
+    C = (1 + b[:, None] * b[None, :]) / 4
+
+    d = t[:, None] - t[None, :]
+    dr = r[:, None] - r[None, :]
+
+    p = 1 / ELL**2
+
+    # Gaussian RBF
+    E = LAMBDA_K * torch.exp(
+        -0.5 * p * (d**2 + dr**2)
+    )
+
+    # カーネル本体
+    K = C * (1 + a[:, None] * a[None, :]) + E
+
+    # dK/dt_i
+    D = 2 * C * a[None, :] - p * d * E
+
+    # d²K/dt_i dt_j
+    H = 4 * C + (p - p**2 * d**2) * E
+
+    # 重要度補正
+    if use_is:
+        w = importance(t, r)
+
+        W = w[:, None] * w[None, :]
+
+        K = K * W
+        D = D * W
+        H = H * W
+
+    # U統計量なので同一標本同士の積を除外
+    for block in (K, D, H):
+        block.fill_diagonal_(0)
+
+    return torch.cat(
+        [
+            torch.cat([K, D.T], 1),
+            torch.cat([D, H], 1),
+        ],
+        0,
+    )
+
+def kernel_u(M, R, A, P):
+    """
+    M : [2N, 2N]
+    R : [N, 3, pixels]
+    A : [N, channels, pixels]
+    P : [N, channels, pixels]
+
+    R = G - z_r = (t-r)y - F
+    A = D_t psi + score * psi
+    P = psi
+
+    戻り値は弱損失と dL/dF。
+    """
+
+    n = len(R)
+
+    if n < 2:
+        raise ValueError("U statistic requires at least 2 samples")
+
+    B = torch.cat([A, P], 0).double()
+
+    # [2N, channels, 3, pixels]
+    X = (
+        B[:, :, None, :]
+        * R.double().repeat(2, 1, 1)[:, None]
+    )
+
+    den = n * (n - 1) * X[0].numel()
+
+    # カーネル行列による全標本間の集計
+    Y = (M @ X.flatten(1)).view_as(X)
+
+    value = (X * Y).sum() / den
+
+    # 手計算による勾配
+    g0, g1 = (
+        Y * B[:, :, None, :]
+    ).sum(1).chunk(2, 0)
+
+    # R = h*y - F なので負号が必要
+    grad_F = -2 * (g0 + g1) / den
+
+    return value, grad_F.to(R)
+
+
+
+@torch.no_grad()
+def collect_train(
+    net,
+    g,
+    pos,
+    cnn,
+    stats,
+    micro,
+    uniform,
+    seed,
+):
+    # 旧layer2実験は既存の処理を利用
+    if uniform:
+        return collect(
+            net, g, pos, cnn, stats,
+            micro, True, seed
+        )
+
+    t, r = g[2:4]
+
+    M = time_matrix(t, r, use_is=True)
+
+    parts = []
+    errors = []
+    bank = {k: [] for k in TARGET}
+
+    for j, sl in enumerate(batches(len(t), micro)):
+        sub = tuple(v[sl] for v in g)
+
+        key = seed + 2 * j
+
+        # F = (t-r)u
+        fi = field(net, sub, pos, False, key)
+
+        # G - z_r
+        yp = select(sub[1], pos)
+
+        interval = (t[sl] - r[sl])[:, None, None]
+
+        errors.append(interval * yp - fi)
+
+        # 既存のResNet18、RGB特徴、CNN JVPを利用
+        base = coeffs(
+            sub,
+            pos,
+            cnn,
+            stats,
+            False,
+            legacy_probe=True,
+        )
+
+        for k, (a, p, _) in base.items():
+
+            # 既存の [psi, (2t-1)psi] のうち
+            # 時間基底を掛ける前の部分だけを取り出す
+            A = a.chunk(2, 1)[0]
+            P = p.chunk(2, 1)[0]
+
+            bank[k].append((A, P))
+
+        # 既存のbackward()と互換性を維持
+        parts.append((sub, key, {}, fi, None))
+
+    R = torch.cat(errors)
+
+    values = {}
+
+    for k, pairs in bank.items():
+        A, P = (torch.cat(v) for v in zip(*pairs))
+
+        values[k], grad = kernel_u(M, R, A, P)
+
+        for part, chunk in zip(
+            parts,
+            grad.split(micro),
+            strict=True,
+        ):
+            part[2][k] = [chunk]
+
+    return parts, values
+    
+
 @torch.no_grad()
 def collect(net, g, pos, cnn, stats, micro, uniform, seed):
     # Pooled moments across ALL off-diagonal examples, independent of microbatch.
@@ -313,6 +557,8 @@ def norm(net):
 
 def calibrate(net, cnn, stats, draw_fn, micro, uniform, repeats=3):
     ratios = {k: [] for k in TARGET}
+
+    
     for i in range(repeats):
         d, groups, pos = draw_fn(i)
         bs = len(d[0]) + sum(len(g[0]) for g in groups)
@@ -320,13 +566,17 @@ def calibrate(net, cnn, stats, draw_fn, micro, uniform, repeats=3):
         point(net, d, bs, micro, 750000 + i * 10000, True)
         dn = norm(net).item()
         packs = [
-            collect(net, g, pos, cnn, stats, micro, uniform, 900000 + 10000 * i + 3000 * j)
+            collect_train(net, g, pos, cnn, stats, micro, uniform, 900000 + 10000 * i + 3000 * j)
             for j, g in enumerate(groups)
         ]
+
+        
         for name in TARGET:
             net.zero_grad(set_to_none=True)
             for g, pack in zip(groups, packs, strict=True):
                 backward(net, pack, pos, {name: len(g[0]) / bs}, check=i == 0 and name == "H")
+
+            
             ratios[name].append(norm(net).item() / dn)
         del packs, pack
     net.zero_grad(set_to_none=True)
@@ -343,22 +593,29 @@ def update_grad(net, batch, arm, cnn, stats, weights, micro, seed, detail=False)
     net.zero_grad(set_to_none=True)
     ld, md = point(net, d, bs, micro, seed, True)
     metrics = dict(diag_mse=md, n_diag=len(d[0]), diag_objective=ld)
+
+    
     if detail:
         saved = [p.grad.detach().clone() for p in net.parameters() if p.grad is not None]
         metrics["diag_grad"] = norm(net)
+
+    
     off = 0
+    
     for i, g in enumerate(groups):
         key = seed + 5000 * (i + 1)
         if arm == "mf":
             off, mse = point(net, g, bs, micro, key, False)
             metrics["off_mse"] = mse
+            
         else:
-            pack = collect(net, g, pos, cnn, stats, micro, arm == "layer2", key)
+            pack = collect_train(net, g, pos, cnn, stats, micro, arm == "layer2", key)
             w = {k: v * len(g[0]) / bs for k, v in weights.items()}
             backward(net, pack, pos, w)
             off = off + sum(w[k] * v for k, v in pack[1].items())
             metrics.update({f"U_{k}_{i}": v for k, v in pack[1].items()})
             del pack
+            
     metrics.update(objective=ld + off, off_objective=off, grad=norm(net))
     if detail:
         vv = []
