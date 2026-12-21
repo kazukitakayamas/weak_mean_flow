@@ -41,6 +41,7 @@ def probe(net, test, seed, micro, device):
     y = e - x
     z = x + bc(t) * y
     outputs = []
+    endpoint = []
     for sl in batches(n, micro):
         a, b, c, v = z[sl], t[sl], r[sl], y[sl]
         diag = u(net, a, b, b, None) - v
@@ -53,12 +54,30 @@ def probe(net, test, seed, micro, device):
         mid = a - bc(b - c) * pred
         direct = a - bc(b) * u(net, a, b, torch.zeros_like(b), None)
         split = mid - bc(c) * u(net, mid, c, torch.zeros_like(c), None)
+        
+        # 1-NFEの実際の生成端点
+        t1 = torch.ones_like(b)
+        r0 = torch.zeros_like(b)
+
+        # モデルの対角速度を用いた自己整合性診断
+        v1 = u(net, e[sl], t1, t1, None)
+
+        u1, du1 = torch.func.jvp(
+            lambda zz, tt: u(
+                net, zz, tt, r0, None
+            ),
+            (e[sl], t1),
+            (v1, t1),
+        )
+
+        # h = 1
+        endpoint.append(u1 + du1 - v1)
         outputs.append(
             (diag, point, direct - split, generate(net, e[sl], 1), generate(net, e[sl], 16))
         )
     diag, point, gap, one, multi = map(torch.cat, zip(*outputs, strict=True))
     net.train(training)
-    result = {}
+    result = {"point_01_diag": mse(torch.cat(endpoint)),}
     for name, value in (("diag", diag), ("point", point), ("split", gap)):
         result[name] = mse(value)
         for i in range(5):
