@@ -143,34 +143,135 @@ class FID:
         return v
 
 
+
 @torch.no_grad()
 def weak_probe(net, test, seed, micro, device, cnn, stats):
-    """Keep the old v0 F probe and add a separate G(r,t) probe on identical inputs."""
-    from core import as_centered_g, coeffs, residual, select
+
+    from core import (
+        as_centered_g,
+        coeffs,
+        residual,
+        select,
+        time_matrix,
+        kernel_u,
+    )
 
     was = net.training
     net.eval()
+
     rng = torch.Generator().manual_seed(seed + 523)
+
     x = test.to(device).float() / 127.5 - 1
-    e = torch.randn(x.shape, generator=rng).to(device)
-    pair = torch.sigmoid(2 * torch.randn((len(x), 2), generator=rng) - 2).to(device)
-    r, t = pair.min(1).values, pair.max(1).values
-    pos = torch.randperm(1024, generator=rng)[:64].to(device)
+
+    e = torch.randn(
+        x.shape, generator=rng
+    ).to(device)
+
+    # 評価分布は従来のqを維持
+    pair = torch.sigmoid(
+        2 * torch.randn(
+            (len(x), 2), generator=rng
+        ) - 2
+    ).to(device)
+
+    r = pair.min(1).values
+    t = pair.max(1).values
+
+    pos = torch.randperm(
+        1024, generator=rng
+    )[:64].to(device)
+
     z = (1 - bc(t)) * x + bc(t) * e
+
     sums, ss = {}, {}
+
+    errors = []
+    bank = {}
+
     for i in batches(len(x), micro):
-        sub = (z[i], e[i] - x[i], t[i], r[i], e[i], None)
-        fi = (t[i] - r[i])[:, None, None] * select(u(net, z[i], t[i], r[i], None), pos)
+
+        sub = (
+            z[i],
+            e[i] - x[i],
+            t[i],
+            r[i],
+            e[i],
+            None,
+        )
+
+        fi = (
+            (t[i] - r[i])[:, None, None]
+            * select(
+                u(net, z[i], t[i], r[i], None),
+                pos,
+            )
+        )
+
         yp = select(sub[1], pos)
-        base = coeffs(sub, pos, cnn, stats, False, legacy_probe=True)
+
+        base = coeffs(
+            sub,
+            pos,
+            cnn,
+            stats,
+            False,
+            legacy_probe=True,
+        )
+
+        errors.append(
+            (t[i] - r[i])[:, None, None] * yp - fi
+        )
+
         for k, v in base.items():
-            for name, c in ((k, v), ("G_rt_" + k, as_centered_g(v, t[i], r[i]))):
+
+            a, p, _ = v
+
+            bank.setdefault(k, []).append(
+                (
+                    a.chunk(2, 1)[0],
+                    p.chunk(2, 1)[0],
+                )
+            )
+
+            # 旧F形式と旧G形式も維持
+            for name, c in (
+                (k, v),
+                ("G_rt_" + k, as_centered_g(v, t[i], r[i])),
+            ):
                 q = residual(c, fi, yp, None).double()
+
                 sums[name] = sums.get(name, 0) + q.sum(0)
-                ss[name] = ss.get(name, 0) + q.square().sum()
+
+                ss[name] = (
+                    ss.get(name, 0) + q.square().sum()
+                )
+
     net.train(was)
+
     n = len(x)
-    return {
-        "heldout_U_" + k: (s.square().sum() - ss[k]) / (n * (n - 1) * s.numel())
+
+    result = {
+        "heldout_U_" + k:
+        (s.square().sum() - ss[k])
+        / (n * (n - 1) * s.numel())
+
         for k, s in sums.items()
     }
+
+    # 評価標本は元のqから抽出しているので
+    # 重要度補正は適用しない
+    M = time_matrix(t, r, use_is=False)
+
+    R = torch.cat(errors)
+
+    for k, pairs in bank.items():
+
+        A, P = (
+            torch.cat(v) for v in zip(*pairs)
+        )
+
+        result["heldout_U_K_" + k] = kernel_u(
+            M, R, A, P
+        )[0]
+
+    return result
