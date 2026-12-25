@@ -3,6 +3,11 @@
 CIFAR-10 で、非対角の学習を弱形式にすると、各更新で瞬間速度の誤差と長い区間の生成写像がどう変わるかを調べる。
 固定入力で更新前後を測り、同じ更新番号の MeanFlow と照合できるようにする。
 
+## 保存済みの MeanFlow を分析する
+
+[分析①の実行手順](analysis1/README.md) を参照。元論文再現の `mf` を固定し、1 回生成の出力に介入して FID の変化を測る。
+既存の学習処理と再開用ファイルは変更しない。
+
 ## 使うコード
 
 [weak_v0.py](weak_v0.py) が実験条件を固定し、[train.py](runtime/train.py) の `train_arm` を呼ぶ。
@@ -50,10 +55,12 @@ s(t)=\partial_t\log q(r,t)
 =\frac{2t-1-(\operatorname{logit}(t)+2)/4}{t(1-t)}.
 $$
 
-試験関数 $\phi$ について、実装は次の量を集計する。積は試験関数の各成分と RGB 各成分の積である。
+学習条件 `weak` は中心化した G 形式を使う。$G_\theta=z_t-F$、$z_r=z_t-(t-r)y$ なので、
+$G_\theta-z_r=(t-r)y-F$ となる。$D_t=\partial_t+y\cdot\nabla_z$ では $r$ を固定する。
+積は試験関数の各成分と RGB 各成分の積である。
 
 $$
-k_i=(D_t\phi_i+s(t_i)\phi_i)F_i+\phi_i y_i,\qquad
+k_i=(D_t\phi_i+s(t_i)\phi_i)\big[(t_i-r_i)y_i-F_i\big],\qquad
 U=\frac{\|\sum_i k_i\|^2-\sum_i\|k_i\|^2}{n(n-1)d}.
 $$
 
@@ -65,7 +72,12 @@ microbatch をまたいで和を取り、同じ標本同士の積を除く。有
 - L は ImageNet 学習済み ResNet18 の layer2 までを固定し、ReLU を SiLU、MaxPool を AvgPool に替えて標準化した特徴。
 - LOW は 5×5 と 13×13 の局所平均の差、および 13×13 の平均。
 
-各更新で 64 画素を選び、時間基底 1 と 2t−1 を使う。H、L、LOW の 0.35、0.35、0.30 は対角に対する勾配ノルム比の目標値。
+各更新で 64 画素を共有し、固定時間基底 $1, 2t-1, 2r-1, (2t-1)(2r-1)$ を使う。
+`heldout_U_G_rt_*` はこの G 形式を測る。比較用の `heldout_U_H/L/LOW` は従来の F 形式
+$k_F=(D_t\phi+s\phi)F+\phi y$ と時間基底 2 本を使う。
+同じ基底なら部分積分により母集団で $E[k_G]=-E[k_F]$ となるが、有限標本の値や異なる基底の U は一致しない。
+U が小さくても有限個のモーメントから平均速度の一意性は保証できない。
+H、L、LOW の 0.35、0.35、0.30 は対角に対する勾配ノルム比の目標値。
 実際の係数は初期校正で決めて `calibration.json` に保存する。
 弱損失の JVP は固定 CNN に使う。生成器の JVP はこの条件では診断のみに使う。
 
@@ -111,6 +123,9 @@ bash run.sh logs
 | fid.jsonl | 2,000 更新ごとに raw / EMA の 1 NFE FID。CIFAR-10 訓練画像 50,000 枚と生成画像 50,000 枚 |
 | latest.pt / step_*.pt | 再開用は初期と 250 更新ごと。評価用は 2,000 更新ごと |
 
+`point` は t が 0.1, 0.3, 0.5, 0.7, 0.9、r=t/2 で最大区間長は 0.45。
+`split` は同じ t から 0 へ、直接と t/2 経由を比較する。推論端点 (r,t)=(0,1) は上記の分析①で別に測る。
+
 比較には同一 step・同一種類の指標を使う。両手法で目的関数の定義が違うため、objective の大小だけで優劣を判定できない。
 1 NFE と 16 NFE の一致だけでも画質は決まらない。分散や FID と併せて読む。
 
@@ -120,4 +135,4 @@ bash run.sh logs
   runtime/models の unet.py、groupnorm.py、augment.py、time_sampler.py、ema.py、meanflow.py は同版から無改変で収録。
   元の著作権表示を各ファイルに保持した。[ライセンス](runtime/models/LICENSE) は CC BY-NC-SA 4.0。本実験の追加コードも同条件で提供する。
 - [初期の弱形式実装](https://github.com/kazukitakayamas/weak_mean_flow/blob/5f3c7964c4c3f07573fb21469419066d8f2fd4c2/run_resnet.py) に基づき、時刻の扱い、密度補正、バッチ集計、診断を変更。
-  2026-12-18 の mf20k の学習コードを維持し、micro 切り替え対応の集計処理を収録した。
+  mf20k の weak 条件を中心化 G 形式と 4 時間基底で実行する。
